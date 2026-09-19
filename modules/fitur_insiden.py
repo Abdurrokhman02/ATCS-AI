@@ -50,6 +50,9 @@ class IncidentDetector:
         self._stopped = {}       # tid -> True/False
         self._stopped_since = {} # tid -> waktu mulai berhenti
         self._seen = {}          # tid -> jumlah frame terlihat
+        # Global cooldown accident: mencegah event kecelakaan dipetik ulang setiap frame
+        self._last_accident_time = -1e9
+        self._accident_cooldown_detik = 30.0
 
     def update(self, detections, t_sekarang, frame=None, frame_idx=0):
         """Proses satu frame. Returns list event dict."""
@@ -169,13 +172,21 @@ class IncidentDetector:
         return None
 
     def _emit(self, events, tid, tipe, t_sekarang, conf, crop_image=None):
-        key = (tid, tipe)
-        if t_sekarang - self._last_event.get(key, -1e9) >= self.cooldown_detik:
-            self._last_event[key] = t_sekarang
-            ev = {"tipe": tipe, "tid": tid, "confidence": conf, "t": t_sekarang}
-            if crop_image is not None:
-                ev["crop_image"] = crop_image
-            events.append(ev)
+        # 1. Cek global accident cooldown — jangan emit event kecelakaan berulang tiap frame
+        if t_sekarang - self._last_accident_time < self._accident_cooldown_detik:
+            # Masih dalam cooldown global, lewati emit tapi masih update last_event spesifik
+            pass
+        else:
+            # Luar cooldown, proceed with normal emit check
+            key = (tid, tipe)
+            if t_sekarang - self._last_event.get(key, -1e9) >= self.cooldown_detik:
+                self._last_event[key] = t_sekarang
+                ev = {"tipe": tipe, "tid": tid, "confidence": conf, "t": t_sekarang}
+                if crop_image is not None:
+                    ev["crop_image"] = crop_image
+                events.append(ev)
+                # Update global accident cooldown setiap kali event berhasil di-emit
+                self._last_accident_time = t_sekarang
 
     def bersihkan_memori(self, t_sekarang, timeout=20.0):
         stale = [tid for tid, st in self._state.items() if t_sekarang - st["t"] > timeout]

@@ -6,7 +6,7 @@ import numpy as np
 # ==========================================
 CAM_CONFIG = {
     "camera_id": "CCTV_Jalan_01",
-    "video_source": "./samples/sampel 1.mp4", #ganti ke rtsp nanti
+    "video_source": "./samples/samplekecelakaan.mp4", #ganti ke rtsp nanti
     "jarak_garis_meter": 5.5,
     "free_flow_speed_kmh": 40.0,
     "panjang_segmen_meter": 50.0,
@@ -22,7 +22,7 @@ CAM_CONFIG = {
 # ==========================================
 MODEL_CONFIG = {
     "path": "models/best_kendaraan2.pt",
-    "conf": 0.5   # threshold moderat: lebih sensitif drpd 0.30, tidak senoisy 0.20
+    "conf": 0.1   # threshold moderat: lebih sensitif drpd 0.30, tidak senoisy 0.20
 }
 
 # ==========================================
@@ -80,15 +80,29 @@ LAWAN_ARAH_CONFIG = {
 # DETEKSI INSIDEN (Incident)
 # ==========================================
 INSIDEN_CONFIG = {
-    "ambang_berhenti_px": 2.5,       # gerak < ambang (px/detik) = dianggap berhenti
-    "durasi_berhenti_detik": 8.0,    # berhenti sekian detik -> event "kendaraan berhenti"
-    "kecepatan_tinggi_px": 12.0,     # kecepatan awal utk deteksi pengereman mendadak
-    "kecepatan_rendah_px": 2.0,      # kecepatan akhir utk deteksi pengereman mendadak
+    "ambang_berhenti_px": 1.5,       # gerak < ambang (px/detik) = dianggap berhenti
+    "durasi_berhenti_detik": 6.0,    # berhenti sekian detik -> event "kendaraan berhenti"
+    "kecepatan_tinggi_px": 8.0,     # kecepatan awal utk deteksi pengereman mendadak
+    "kecepatan_rendah_px": 1.5,      # kecepatan akhir utk deteksi pengereman mendadak
     "frame_hard_brake": 5,           # lebar window pengereman mendadak
-    "ambang_iou_tabrakan": 0.25,     # IoU minimal antar box utk "potensi tabrakan"
+    "ambang_iou_tabrakan": 0.35,     # IoU minimal antar box utk "potensi tabrakan"
     "min_seen_frames": 3,            # track harus terlihat N frame agar event dipertimbangkan
     "cooldown_detik": 30.0,
     "buffer_size": 90                # buffer frame history untuk time machine snapshot (~3.6s @25fps)
+}
+
+# ==========================================
+# DETEKSI KECELAKAAN VISUAL (TF SavedModel, port vehicle-crash-detector)
+# ==========================================
+CRASH_TF_CONFIG = {
+    "model_path": "models/crash_tf/saved_model",
+    "conf": 0.5,             # hasil sweep di samplekecelakaan.mp4: skor puncak ~0.81,
+                             # threshold VCD asli 0.92 tidak pernah tembus di CCTV ini
+    "tiap_N_frame": 5,       # inferensi TF tiap 5 frame (hemat CPU)
+    "frame_konfirmasi": 3,   # butuh 3 inferensi positif beruntun sebelum emit
+    "cooldown_detik": 30.0,  # jeda antar event kecelakaan
+    "max_detections": 1,
+    "tampil_detik": 5.0,    # box + banner kecelakaan menetap selama N detik (visual latch)
 }
 
 # ==========================================
@@ -123,6 +137,7 @@ FLAGS = {
     "KEMACETAN": True,
     "LAWAN_ARAH": True,
     "INSIDEN": True,
+    "KECELAKAAN": True,
     "ANPR": True
 }
 
@@ -133,7 +148,8 @@ BUTTONS = {
     "KEMACETAN": (440, 15, 580, 45),
     "LAWAN_ARAH": (600, 15, 750, 45),
     "INSIDEN": (760, 15, 900, 45),
-    "ANPR": (910, 15, 1040, 45)
+    "KECELAKAAN": (910, 15, 1060, 45),
+    "ANPR": (1070, 15, 1200, 45)
 }
 
 CLASS_NAMES = {0: "Orang", 1: "Motor", 2: "Mobil", 3: "Bus", 4: "Truk"}

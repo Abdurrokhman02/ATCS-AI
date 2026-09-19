@@ -11,7 +11,7 @@ import supervision as sv
 
 from config import (
     CAM_CONFIG, GARIS, KEMACETAN_CONFIG, LAWAN_ARAH_CONFIG,
-    INSIDEN_CONFIG, ANPR_CONFIG, OUTPUT_CONFIG,
+    INSIDEN_CONFIG, CRASH_TF_CONFIG, ANPR_CONFIG, OUTPUT_CONFIG,
     MODEL_CONFIG, TRACKER_CONFIG, SMOOTHER_CONFIG,
     FLAGS, BUTTONS, CLASS_NAMES,
 )
@@ -20,6 +20,7 @@ from modules.fitur_kecepatan import hitung_kecepatan_kendaraan, get_rata_rata_ke
 from modules.fitur_kemacetan import cek_status_kemacetan
 from modules.fitur_lawan_arah import WrongWayDetector
 from modules.fitur_insiden import IncidentDetector
+from modules.fitur_crash_tf import CrashTFDetector
 from modules.fitur_anpr import ANPRReader
 from modules.event_logger import EventLogger
 from modules.fitur_stabilisasi import BoxPersistence
@@ -47,7 +48,10 @@ def parse_args():
                    help="Path output laporan statistik JSON")
     p.add_argument("--no-lawan-arah", action="store_true", help="Nonaktifkan modul Lawan Arah")
     p.add_argument("--no-insiden", action="store_true", help="Nonaktifkan modul Insiden")
+    p.add_argument("--no-kecelakaan", action="store_true", help="Nonaktifkan modul Kecelakaan (TF)")
     p.add_argument("--no-anpr", action="store_true", help="Nonaktifkan modul ANPR")
+    p.add_argument("--device", default="",
+                   help="Device YOLO ('cuda:0', 'cpu', ...). Kosong = otomatis (cuda bila tersedia)")
     return p.parse_args()
 
 
@@ -74,6 +78,8 @@ def main():
         FLAGS["LAWAN_ARAH"] = False
     if args.no_insiden:
         FLAGS["INSIDEN"] = False
+    if args.no_kecelakaan:
+        FLAGS["KECELAKAAN"] = False
     if args.no_anpr:
         FLAGS["ANPR"] = False
 
@@ -100,6 +106,20 @@ def main():
 
     # ---------- AI & TRACKER ----------
     model = YOLO(args.model)
+    if args.device:
+        device = args.device
+    else:
+        try:
+            import torch
+            device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        except Exception:
+            device = "cpu"
+    use_half = False  # FP16 via arg 'half' deprecated di ultralytics baru; cukup penempatan device
+    try:
+        model.to(device)
+    except Exception as e:
+        print(f"[WARN] model.to({device}) gagal ({e}), lanjut device default")
+    print(f"[DEVICE] YOLO memakai device={device}")
     smoother = sv.DetectionsSmoother(length=SMOOTHER_CONFIG["length"])
     box_persist = BoxPersistence(
         grace_frames=SMOOTHER_CONFIG["persist_grace_frames"],
@@ -124,6 +144,15 @@ def main():
         cooldown_detik=LAWAN_ARAH_CONFIG["cooldown_detik"],
     )
     incident = IncidentDetector(INSIDEN_CONFIG)
+    crash_tf = None
+    last_crash = None  # visual latch: {"t": float, "bbox": [x1,y1,x2,y2], "confidence": float}
+    crash_tampil = float(CRASH_TF_CONFIG.get("tampil_detik", 5.0))
+    if FLAGS["KECELAKAAN"]:
+        try:
+            crash_tf = CrashTFDetector(CRASH_TF_CONFIG)
+        except Exception as e:
+            print(f"[WARN] Modul Kecelakaan TF nonaktif: {e}")
+            crash_tf = None
     anpr = ANPRReader(ANPR_CONFIG) if ANPR_CONFIG["enabled"] else None
     logger = EventLogger(OUTPUT_CONFIG["event_dir"],
                          simpan_snapshot=OUTPUT_CONFIG["simpan_snapshot"],
@@ -179,6 +208,7 @@ def main():
             persist=True,
             tracker="botsort.yaml",
             classes=[1, 2, 3, 4],
+            device=device,
             verbose=False,
         )[0]
 
@@ -233,6 +263,13 @@ def main():
         # 4. Modul AI lanjutan (reuse SMOOTHED detections for rendering & other analytics)
         wrong_mask, ww_events = wrongway.update(detections_smooth, t_sekarang)
         incident_events = incident.update(detections_persist, t_sekarang, frame=frame, frame_idx=frame_idx)
+        crash_events = []
+        if FLAGS["KECELAKAAN"] and crash_tf is not None:
+            try:
+                crash_events = crash_tf.update(frame, t_sekarang, frame_idx=frame_idx)
+            except Exception as e:
+                print(f"[WARN] Kecelakaan TF gagal pada frame {frame_idx}: {e}")
+                crash_events = []
 
         total_akumulasi = counter.get_total_akumulasi()
         in_count, out_count = counter.get_in_out()
@@ -271,6 +308,22 @@ def main():
                 metadata.update(_proses_anpr(anpr, ev["tid"], snap, t_sekarang, ev["tipe"], recent_events))
                 logger.log_event(ev["tipe"], ev["confidence"], snap, metadata=metadata)
                 recent_events.append(f"{ev['tipe']} #{ev['tid']}")
+                print(f"[INSIDEN] {ev['tipe']} | tid={ev['tid']} | confidence={ev['confidence']:.3f} | t={t_sekarang:.1f}s")
+
+        if FLAGS["KECELAKAAN"]:
+            for ev in crash_events:
+                box = np.array(ev["bbox"], dtype=float) if ev.get("bbox") else None
+                snap = _crop_by_box(frame, box)
+                metadata = {"tracker_id": ev.get("tid", -1), "detector": "crash_tf"}
+                if ev.get("bbox"):
+                    metadata["bbox"] = [int(v) for v in ev["bbox"]]
+                    last_crash = {"t": t_sekarang,
+                                  "bbox": [int(v) for v in ev["bbox"]],
+                                  "confidence": float(ev["confidence"])}
+                total_event_count += 1
+                logger.log_event(ev["tipe"], ev["confidence"], snap, metadata=metadata)
+                recent_events.append(f"{ev['tipe']} {ev['confidence']:.2f}")
+                print(f"[KECELAKAAN] {ev['tipe']} | confidence={ev['confidence']:.3f} | t={t_sekarang:.1f}s")
 
         # 6. RENDER - use smoothed detections for visual stability
         annotated = frame.copy()    
@@ -278,12 +331,34 @@ def main():
         if FLAGS["DETEKSI"]:
             if len(detections_smooth):
                 annotated = box_annotator.annotate(scene=annotated, detections=detections_smooth)
-                labels = [f"#{tid} {CLASS_NAMES.get(cid, '?')}"
-                          for tid, cid in zip(detections_smooth.tracker_id, detections_smooth.class_id)]
+                if detections_smooth.tracker_id is not None:
+                    labels = [f"#{tid} {CLASS_NAMES.get(cid, '?')}"
+                              for tid, cid in zip(detections_smooth.tracker_id, detections_smooth.class_id)]
+                else:
+                    # Tracker kehilangan ID di frame ini: label class saja tanpa ID.
+                    labels = [f"{CLASS_NAMES.get(cid, '?')}"
+                              for cid in detections_smooth.class_id]
                 annotated = label_annotator.annotate(scene=annotated, detections=detections_smooth, labels=labels)
 
         if FLAGS["LAWAN_ARAH"]:
             annotated = _render_wrong_way(annotated, detections_smooth, wrong_mask)
+
+        if FLAGS["INSIDEN"]:
+            annotated = _render_incident_alerts(annotated, detections_smooth, incident_events)
+
+        if FLAGS["KECELAKAAN"]:
+            # Visual latch: box menetap tampil_detik agar tidak hanya 1 frame.
+            crash_visual = list(crash_events)
+            if last_crash is not None:
+                if t_sekarang - last_crash["t"] > crash_tampil:
+                    last_crash = None
+                elif not crash_visual and last_crash.get("bbox"):
+                    crash_visual = [{"tipe": "Kecelakaan",
+                                     "confidence": last_crash["confidence"],
+                                     "bbox": last_crash["bbox"]}]
+            annotated = _render_incident_alerts(annotated, detections_smooth, crash_visual)
+            if last_crash is not None and t_sekarang - last_crash["t"] <= crash_tampil:
+                _render_crash_banner(annotated)
 
         if FLAGS["COUNTING"]:
             try:
@@ -293,8 +368,8 @@ def main():
                 annotated = l1_annotator.annotate(annotated, line_counter=LINE1)
                 annotated = l2_annotator.annotate(annotated, line_counter=LINE2)
 
-        _render_ui(annotated, total_akumulasi, in_count, out_count, kendaraan_live,
-                   avg_speed, status_macet, color_macet, recent_events)
+        annotated = _render_ui(annotated, total_akumulasi, in_count, out_count, kendaraan_live,
+                               avg_speed, status_macet, color_macet, recent_events)
 
         if out_writer is not None:
             out_writer.write(annotated)
@@ -318,11 +393,14 @@ def main():
                 ids_str = ",".join(map(str, sorted(curr_tracker_ids))) if curr_tracker_ids else "-"
                 new_str = ",".join(map(str, sorted(new_ids))) if new_ids else "-"
                 lost_str = ",".join(map(str, sorted(lost_ids))) if lost_ids else "-"
+                ev_text = ""
+                if recent_events:
+                    ev_text = " | ".join(list(recent_events)[-3:])
                 print(f"[{frame_idx:6d}] t={t_sekarang:5.1f}s "
                       f"tracked={n_tracked:2d} persist={n_persist_out:2d} smooth={n_smooth_out:2d} "
                       f"ids=[{ids_str}] new=[{new_str}] lost=[{lost_str}] "
                       f"live={kendaraan_live:2d} total={total_akumulasi:4d} "
-                      f"avg={avg_speed:5.1f} km/h {status_macet:6s} events={total_event_count}")
+                      f"avg={avg_speed:5.1f} km/h {status_macet:6s} events={total_event_count} {ev_text}")
             if frame_idx % max(1, int(fps * 10)) == 0:
                 c1 = int(crossed_l1.sum()) if len(crossed_l1) else 0
                 c2 = int(crossed_l2.sum()) if len(crossed_l2) else 0
@@ -347,6 +425,8 @@ def main():
                 FLAGS["INSIDEN"] = not FLAGS["INSIDEN"]
             elif key == ord('7'):
                 FLAGS["ANPR"] = not FLAGS["ANPR"]
+            elif key == ord('8'):
+                FLAGS["KECELAKAAN"] = not FLAGS["KECELAKAAN"]
 
         frame_idx += 1
 
@@ -442,6 +522,59 @@ def _render_wrong_way(frame, detections, wrong_mask):
         cv2.rectangle(frame, (x1, y1 - th - 8), (x1 + tw + 6, y1), (0, 0, 255), -1)
         cv2.putText(frame, label, (x1 + 3, y1 - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
                     (255, 255, 255), 2)
+    return frame
+
+
+def _render_incident_alerts(frame, detections, incident_events):
+    """Gambar bounding box dan label untuk kendaraan yang memicu insiden."""
+    if not incident_events:
+        return frame
+
+    event_colors = {
+        "Kendaraan Berhenti": (0, 165, 255),
+        "Pengereman Mendadak": (0, 215, 255),
+        "Potensi Tabrakan": (0, 0, 255),
+        "Kecelakaan": (0, 0, 255),
+    }
+
+    def _draw_box_label(x1, y1, x2, y2, color, label):
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 3)
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+        cv2.rectangle(frame, (x1, max(0, y1 - th - 10)), (x1 + tw + 8, y1), color, -1)
+        cv2.putText(frame, label, (x1 + 4, max(10, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+                    (255, 255, 255), 2)
+
+    seen = set()
+    for ev in incident_events:
+        # Event visual TF membawa bbox langsung (tid = -1), bukan tracker id.
+        if ev.get("bbox"):
+            color = event_colors.get(ev["tipe"], (0, 255, 255))
+            x1, y1, x2, y2 = map(int, ev["bbox"])
+            _draw_box_label(x1, y1, x2, y2, color, f"{ev['tipe']} {ev.get('confidence', 0.0):.2f}")
+            continue
+        if detections is None or detections.tracker_id is None or "tid" not in ev:
+            continue
+        tid = int(ev["tid"])
+        if tid in seen:
+            continue
+        seen.add(tid)
+
+        box = find_box_by_tid(detections, tid)
+        if box is None:
+            continue
+
+        x1, y1, x2, y2 = map(int, box)
+        color = event_colors.get(ev["tipe"], (0, 255, 255))
+        _draw_box_label(x1, y1, x2, y2, color, f"{ev['tipe']} #{tid}")
+    return frame
+
+
+def _render_crash_banner(frame):
+    """Strip merah peringatan kecelakaan di atas frame (digambar sebelum tombol UI)."""
+    h, w = frame.shape[:2]
+    cv2.rectangle(frame, (0, 0), (w, 60), (0, 0, 255), -1)
+    cv2.putText(frame, "!!! KECELAKAAN !!!", (20, 40),
+                cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
     return frame
 
 
